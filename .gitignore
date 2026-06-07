@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+venv/
+env/
+.env
+.cursor/
+chroma_db/
+poppler_bin/
+*.jpeg
+*.jpg
+*.png
+*.pdf
