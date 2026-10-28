@@ -1,4 +1,4 @@
-import os
+﻿import os
 from dotenv import load_dotenv
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -71,7 +71,7 @@ if __name__ == "__main__":
     print("Test: vision_extractor.py kullanılarak dosyadan metin çıkarılıyor...")
     
     # vision_extractor dosyasındaki örnek testi kullanarak çıkarımı alıp vektöre gömüyoruz
-    test_image_path = "WhatsApp Image 2019-11-21 at 12.16.48.jpeg"
+    test_image_path = "sample_note.jpg"
     
     print(f"Vision Extractor çalıştırılıyor: {test_image_path}...")
     markdown_result = vision_extractor.extract_from_image(test_image_path)

@@ -1,4 +1,4 @@
-import os
+﻿import os
 from dotenv import load_dotenv
 import google.generativeai as genai
 from pdf2image import convert_from_path
@@ -56,7 +56,7 @@ if __name__ == "__main__":
     print(f"Vision Extractor başlatıldı. Poppler yolu: {poppler_path}")
     print("Dosya PDF ve Görsel içeriklerinden Gemini 1.5 Pro kullanarak Markdown formatında çıkarım yapmak üzere hazır.")
     
-    test_image_path = "WhatsApp Image 2019-11-21 at 12.16.48.jpeg"
+    test_image_path = "sample_note.jpg"
     print(f"\nTest dosyası işleniyor: {test_image_path}")
     result = extract_from_image(test_image_path)
     
