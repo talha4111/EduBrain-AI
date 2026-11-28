@@ -1,252 +1,419 @@
+"""EduBrain-AI — Enterprise Multimodal RAG & Knowledge Platform (Streamlit Web UI).
+
+Features:
+- Multi-workspace isolation (default, ders_notlari, kurumsal_dokumanlar, or custom)
+- Multi-format document ingestion (PDF, PNG/JPG/JPEG/WEBP, Markdown, TXT)
+- SHA-256 content-hash deduplication & per-workspace Document Manager (list/delete)
+- Hybrid Retrieval (Semantic Vector + BM25/Lexical + RRF)
+- Live RAG Quality & Groundedness Telemetry Strip (Grounding %, Citation Coverage %, Confidence, Latency ms)
+- Clickable Source Citation Expanders (exact file, page, header section, relevance scores)
+- Graceful operation even when GEMINI_API_KEY is not yet configured in .env
+"""
+
+from __future__ import annotations
+
 import os
-import streamlit as st
 import tempfile
-import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import streamlit as st
 from dotenv import load_dotenv
 
-# Langchain ve Google GenAI importları
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
-from langchain_chroma import Chroma
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-from langchain_classic.chains import create_retrieval_chain
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_community.chat_message_histories import StreamlitChatMessageHistory
-from langchain_classic.memory import ConversationBufferMemory
-
-# Yardımcı modülümüz (Görüntüden/PDF'den markdown çıkarmak için)
-import vision_extractor
+import rag_engine
+import rag_evaluator
 import vector_store
+import vision_extractor
 
-# --- Page Config ---
-st.set_page_config(page_title="EduBrain AI", page_icon="🧠", layout="wide")
+load_dotenv(override=False)
 
-# --- Initialize Session State ---
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-    
-if "msgs" not in st.session_state:
-    st.session_state.msgs = StreamlitChatMessageHistory(key="special_app_key")
-    
-if "memory" not in st.session_state:
-    st.session_state.memory = ConversationBufferMemory(memory_key="history", chat_memory=st.session_state.msgs, return_messages=True)
-    
-if "vectorstore" not in st.session_state:
-    st.session_state.vectorstore = None
+st.set_page_config(
+    page_title="EduBrain-AI | Enterprise Multimodal RAG",
+    page_icon="🧠",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-if "processed_files" not in st.session_state:
-    st.session_state.processed_files = set()
 
-# --- Yardımcı Fonksiyonlar ---
-def check_api_keys():
-    load_dotenv()
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        st.error("⚠️ .env içerisinde GEMINI_API_KEY bulunamadı!")
-        st.stop()
-    os.environ["GOOGLE_API_KEY"] = api_key
-    return api_key
+def _get_db_path() -> str:
+    return os.getenv("EDUBRAIN_DB_PATH", "./chroma_db")
 
-def load_or_create_db():
-    try:
-        val_model_embed = "models/gemini-embedding-001"
-        embeddings = GoogleGenerativeAIEmbeddings(model=val_model_embed)
-        db_path = "./chroma_db"
-        
-        # Eğer chroma_db varsa yükle, yoksa boş dönecektir
-        if os.path.exists(db_path) and os.path.isdir(db_path):
-            return Chroma(
-                persist_directory=db_path,
-                embedding_function=embeddings,
-                collection_name="vision_docs"
+
+def _init_session_state() -> None:
+    if "api_key_override" not in st.session_state:
+        st.session_state.api_key_override = ""
+    if "active_workspace" not in st.session_state:
+        st.session_state.active_workspace = vector_store.sanitize_workspace_name(
+            os.getenv("EDUBRAIN_DEFAULT_WORKSPACE", "default")
+        )
+    if "chat_histories" not in st.session_state:
+        # Per-workspace chat history: {workspace: [msg_dict, ...]}
+        st.session_state.chat_histories = {}
+    if "top_k" not in st.session_state:
+        st.session_state.top_k = 5
+    if "hybrid_alpha" not in st.session_state:
+        st.session_state.hybrid_alpha = 0.55
+
+
+def _resolve_active_api_key() -> Optional[str]:
+    override = str(st.session_state.get("api_key_override", "")).strip()
+    if override:
+        return override
+    return vision_extractor.resolve_api_key()
+
+
+def _get_store(api_key: Optional[str]) -> vector_store.KnowledgeStore:
+    return vector_store.KnowledgeStore(
+        db_path=_get_db_path(),
+        api_key=api_key,
+        use_remote_embeddings=bool(api_key),
+    )
+
+
+def _confidence_badge(band: str) -> str:
+    if band == rag_evaluator.CONFIDENCE_HIGH:
+        return f"🟢 {band}"
+    if band == rag_evaluator.CONFIDENCE_MEDIUM:
+        return f"🟡 {band}"
+    return f"🔴 {band}"
+
+
+def _render_telemetry_strip(evaluation: Dict[str, Any], model_used: str) -> None:
+    """Render the per-answer RAG Quality & Groundedness telemetry strip."""
+    c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1.8, 1.0, 1.3])
+    c1.metric("Grounding", f"%{evaluation.get('grounding_score', 0.0):.1f}")
+    c2.metric("Kaynak Kapsamı", f"%{evaluation.get('citation_coverage', 0.0):.1f}")
+    c3.metric("Güven Bandı", _confidence_badge(str(evaluation.get("confidence_band", "-"))))
+    c4.metric("Gecikme", f"{evaluation.get('latency_ms', 0.0):.0f} ms")
+    c5.metric("Model", model_used)
+
+    unsupported = evaluation.get("unsupported_numbers") or []
+    if unsupported:
+        st.caption(
+            "⚠️ Doğrulanamayan sayı/kod uyarısı: " + ", ".join(str(x) for x in unsupported[:5])
+        )
+
+
+def _render_sources_expander(sources: List[Dict[str, Any]]) -> None:
+    """Render clickable source citation expanders with exact metadata and scores."""
+    if not sources:
+        return
+    with st.expander(f"📚 Yararlanılan Kaynaklar ({len(sources)} parça)", expanded=False):
+        for idx, src in enumerate(sources, start=1):
+            fname = src.get("source_file", "Bilinmeyen")
+            page = src.get("page_num", 1)
+            section = src.get("section", "Genel")
+            h_score = float(src.get("hybrid_score", 0.0)) * 100.0
+            v_score = float(src.get("vector_score", 0.0)) * 100.0
+            l_score = float(src.get("lexical_score", 0.0)) * 100.0
+            st.markdown(
+                f"**[Kaynak {idx}] `{fname}`** · Sayfa `{page}` · Bölüm: *{section}*  \n"
+                f"Hibrit Alaka: **%{h_score:.1f}** (Vektör: %{v_score:.1f} | BM25/Anahtar Kelime: %{l_score:.1f})"
             )
-    except Exception as e:
-        st.error(f"Veritabanı yüklenirken hata: {e}")
-    return None
+            content = str(src.get("content", "")).strip()
+            preview = content[:650] + ("..." if len(content) > 650 else "")
+            st.info(preview)
 
-def initialize_rag_chain(vectorstore):
-    if not vectorstore:
-        return None
-        
-    try:
-        val_model_chat = "gemini-2.0-flash"
-        llm = ChatGoogleGenerativeAI(model=val_model_chat, temperature=0, max_retries=2)
-        
-        # Hafıza destekli Prompt Template
-        prompt_template = """Sen objektif ve doğrudan konuşan profesyonel bir eğitim asistanısın. Kullanıcıya cevap verirken SADECE sana sağlanan bağlamdaki (context) verileri kullan. Eğer cevap bağlamda yoksa, kesinlikle bilgi uydurma ve doğrudan "Bu bilgi notlarda bulunmuyor" de.
 
-Bağlam: {context}
+def _ingest_uploaded_files(
+    uploaded_files: List[Any],
+    store: vector_store.KnowledgeStore,
+    workspace: str,
+    api_key: Optional[str],
+    prefer_vision: bool,
+) -> None:
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    total = len(uploaded_files)
+    indexed_count = 0
+    duplicate_count = 0
 
-Soru: {input}
+    for idx, uploaded_file in enumerate(uploaded_files):
+        file_name = uploaded_file.name
+        status_text.text(f"İşleniyor ({idx + 1}/{total}): {file_name} ...")
+        suffix = Path(file_name).suffix.lower() or ".txt"
+        raw_bytes = uploaded_file.getvalue()
 
-Cevap:"""
-        
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", prompt_template),
-            MessagesPlaceholder(variable_name="history"),
-            ("human", "{input}")
-        ])
-        
-        combine_docs_chain = create_stuff_documents_chain(llm, prompt)
-        qa_chain = create_retrieval_chain(vectorstore.as_retriever(search_kwargs={"k": 5}), combine_docs_chain)
-        
-        return qa_chain
-        
-    except Exception as e:
-        st.error(f"RAG Zinciri oluşturulurken hata: {e}")
-        return None
+        # Fast pre-check SHA-256 deduplication BEFORE invoking Vision API!
+        raw_hash = vision_extractor.compute_bytes_sha256(raw_bytes)
+        if store.has_document_hash(raw_hash, workspace=workspace):
+            duplicate_count += 1
+            st.info(f"⏭️ Atlandı (SHA-256 tekilleştirme): `{file_name}` zaten '{workspace}' alanında mevcut.")
+            progress_bar.progress((idx + 1) / total)
+            continue
 
-# --- Ana Arayüz (UI) ---
-def main():
-    st.title("🧠 EduBrain AI")
-    st.markdown("Eğitim dökümanlarınızı (PDF, Görsel) yükleyip, bağlama duyarlı olarak asistan ile sohbet edebilirsiniz.")
-    
-    check_api_keys()
+        temp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(raw_bytes)
+                temp_path = tmp.name
 
-    # Uygulama başlarken veritabanını session_state'e yükle (varsa)
-    if st.session_state.vectorstore is None:
-        st.session_state.vectorstore = load_or_create_db()
+            extracted = vision_extractor.extract_document(
+                file_path=temp_path,
+                source_name=file_name,
+                api_key=api_key,
+                prefer_vision=prefer_vision,
+            )
+            for warn in extracted.warnings:
+                st.warning(f"({file_name}) {warn}")
 
-    # --- Sidebar (Veri Yükleme) ---
-    with st.sidebar:
-        st.header("📂 Döküman Yükle")
-        uploaded_files = st.file_uploader("PDF veya Resim dosyası seçin", type=["pdf", "png", "jpg", "jpeg"], accept_multiple_files=True)
-        
-        if st.button("Yükle ve İşle"):
-            if uploaded_files:
-                progress_bar = st.progress(0)
-                status_text = st.empty()
-                
-                total_files = len(uploaded_files)
-                new_files_processed = 0
-                
-                for i, uploaded_file in enumerate(uploaded_files):
-                    file_name = uploaded_file.name
-                    status_text.text(f"İşleniyor ({i+1}/{total_files}): {file_name} ...")
-                    
-                    if file_name in st.session_state.processed_files:
-                        status_text.text(f"Atlanıyor (Zaten eklendi): {file_name}")
-                        progress_bar.progress((i + 1) / total_files)
-                        continue
-                        
-                    # Geçici bir dosyaya kaydet
-                    file_extension = os.path.splitext(file_name)[1]
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=file_extension) as temp_file:
-                        temp_file.write(uploaded_file.getvalue())
-                        temp_file_path = temp_file.name
-                    
-                    # Dosya Uzantısına Göre Çıkarım
-                    try:
-                        if uploaded_file.type == "application/pdf":
-                            extracted_markdown = vision_extractor.extract_from_pdf(temp_file_path)
-                        else:
-                            extracted_markdown = vision_extractor.extract_from_image(temp_file_path)
-                            
-                        # Vektörel Veritabanına Yaz & Güncelle
-                        if extracted_markdown:
-                            status_text.text(f"Vektörleştiriliyor: {file_name} ...")
-                            # vector_store.process_and_store içindeki model ile senkron gidiyor
-                            new_vs = vector_store.process_and_store(extracted_markdown)
-                            if new_vs:
-                                st.session_state.vectorstore = new_vs
-                                st.session_state.processed_files.add(file_name)
-                                new_files_processed += 1
-                            else:
-                                st.error(f"Döküman vektörlere ayrılamadı: {file_name}")
-                        else:
-                            st.error(f"Dökümandan metin çıkarılamadı: {file_name}")
-                    except Exception as e:
-                         st.error(f"İşleme Hatası ({file_name}): {e}")
-                    finally:
-                        if 'temp_file_path' in locals():
-                            try:
-                                os.unlink(temp_file_path) # Temp dosyayı temizle
-                            except Exception:
-                                pass # Eğer dosya kilitli ise atla
-                            
-                    progress_bar.progress((i + 1) / total_files)
-                
-                status_text.text("Tüm işlemler tamamlandı!")
-                if new_files_processed > 0:
-                    st.success(f"{new_files_processed} yeni döküman başarıyla veritabanına eklendi!")
-                    time.sleep(1)
-                    st.rerun()
-                else:
-                    st.info("Eklenecek yeni döküman bulunamadı.")
+            result = store.ingest_extracted_document(extracted, workspace=workspace)
+            if result.status == "indexed":
+                indexed_count += 1
+                st.success(
+                    f"✅ `{file_name}` indekslendi ({result.chunks_added} parça · yöntem: `{extracted.extraction_method}`)."
+                )
+            elif result.status == "duplicate":
+                duplicate_count += 1
+                st.info(f"⏭️ {result.message}")
             else:
-                 st.warning("Lütfen işlem için bir dosya yükleyin!")
+                st.error(f"❌ `{file_name}` işlenemedi: {result.message}")
+        except Exception as exc:
+            st.error(f"❌ İşleme Hatası (`{file_name}`): {exc}")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+        progress_bar.progress((idx + 1) / total)
+
+    status_text.text("Doküman işleme tamamlandı.")
+    if indexed_count > 0:
+        st.toast(f"{indexed_count} yeni doküman '{workspace}' alanına eklendi!", icon="✅")
+    elif duplicate_count > 0:
+        st.toast("Tüm dosyalar zaten indekslenmişti (yinelenen kayıt engellendi).", icon="ℹ️")
+
+
+def main() -> None:
+    _init_session_state()
+
+    # --- Sidebar ---
+    with st.sidebar:
+        st.title("🧠 EduBrain-AI")
+        st.caption("Enterprise Multimodal RAG & Knowledge Platform")
+
+        # 1. API Key Management (never crashes if .env is empty)
+        with st.expander("🔑 API Yapılandırması", expanded=not bool(_resolve_active_api_key())):
+            env_key_present = bool(vision_extractor.resolve_api_key())
+            if env_key_present:
+                st.success("🟢 `.env` üzerinden GEMINI_API_KEY yüklü")
+            else:
+                st.warning("🟠 `.env` içinde GEMINI_API_KEY bulunamadı")
+            entered_key = st.text_input(
+                "Gemini API Anahtarı (İsteğe bağlı geçersiz kılma)",
+                value=st.session_state.api_key_override,
+                type="password",
+                placeholder="AIza...",
+                help="Anahtar sadece mevcut oturumda bellekte tutulur, diske yazılmaz.",
+            )
+            st.session_state.api_key_override = entered_key.strip()
+
+        active_api_key = _resolve_active_api_key()
+        store = _get_store(active_api_key)
 
         st.divider()
-        st.subheader("⚙️ Sistem Durumu")
-        if st.session_state.vectorstore:
-            st.success("🟢 Veritabanı Yüklü")
-        else:
-             st.warning("🟠 Veritabanı Boş")
-             
-        if st.button("🗑️ Sohbet Geçmişini Temizle"):
-             st.session_state.messages = []
-             st.session_state.msgs.clear()
-             st.session_state.memory.clear()
-             st.rerun()
 
-    # --- Chat Interface ---
-    st.subheader("💬 Asistan Sohbeti")
-    
-    # Mevcut mesajları çiz
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+        # 2. Multi-Workspace Selector & Creator
+        st.subheader("🗂️ Çalışma Alanı (Workspace)")
+        workspaces = store.list_workspaces()
+        if st.session_state.active_workspace not in workspaces:
+            workspaces.append(st.session_state.active_workspace)
 
-    # Kullanıcıdan Yeni Mesaj Alma
-    if prompt_text := st.chat_input("Dökümanla ilgili aklınıza takılanları sorun..."):
-        if not st.session_state.vectorstore:
-            st.warning("Mesaj göndermeden önce lütfen soldan bir döküman yükleyerek veritabanı oluşturun.")
+        selected_ws = st.selectbox(
+            "Aktif çalışma alanı",
+            options=workspaces,
+            index=workspaces.index(st.session_state.active_workspace),
+            help="Her çalışma alanı izole bir bilgi tabanıdır; dokümanlar projeler arasında karışmaz.",
+        )
+        st.session_state.active_workspace = selected_ws
+
+        with st.form("create_workspace_form", clear_on_submit=True):
+            new_ws_raw = st.text_input(
+                "Yeni çalışma alanı oluştur",
+                placeholder="örn. hukuk_sozlesmeleri",
+            )
+            create_ws_btn = st.form_submit_button("➕ Oluştur ve Geç", use_container_width=True)
+            if create_ws_btn and new_ws_raw.strip():
+                created_ws = store.ensure_workspace(new_ws_raw.strip())
+                st.session_state.active_workspace = created_ws
+                st.rerun()
+
+        active_ws = st.session_state.active_workspace
+
+        st.divider()
+
+        # 3. Document Uploader
+        st.subheader("📂 Doküman Yükle")
+        uploaded_files = st.file_uploader(
+            "PDF, Görsel, Markdown veya Metin seçin",
+            type=["pdf", "png", "jpg", "jpeg", "webp", "md", "txt"],
+            accept_multiple_files=True,
+        )
+        prefer_vision = st.toggle(
+            "PDF için Gemini Vision OCR kullan",
+            value=bool(active_api_key),
+            help="Kapalıysa veya Poppler yoksa saf Python pypdf metin çıkarımı kullanılır.",
+        )
+        if st.button("🚀 Yükle ve İndeksle", type="primary", use_container_width=True):
+            if uploaded_files:
+                _ingest_uploaded_files(
+                    uploaded_files=uploaded_files,
+                    store=store,
+                    workspace=active_ws,
+                    api_key=active_api_key,
+                    prefer_vision=prefer_vision,
+                )
+            else:
+                st.warning("Lütfen indekslemek için en az bir dosya seçin.")
+
+        st.divider()
+
+        # 4. Document Manager (List & Delete)
+        st.subheader("📑 Doküman Yöneticisi")
+        indexed_docs = store.list_indexed_documents(workspace=active_ws)
+        if not indexed_docs:
+            st.caption(f"`{active_ws}` alanında henüz indekslenmiş doküman yok.")
         else:
-            # 1. Kullanıcı Mesajını Ekrana Ekle
-            st.session_state.messages.append({"role": "user", "content": prompt_text})
+            for doc in indexed_docs:
+                col_info, col_del = st.columns([3.5, 1.2])
+                col_info.markdown(
+                    f"**{doc['source_file']}**  \n"
+                    f"<small>{doc['chunk_count']} parça · {doc['page_count']} syf · `{doc['file_type']}`</small>",
+                    unsafe_allow_html=True,
+                )
+                if col_del.button(
+                    "🗑️",
+                    key=f"del_{active_ws}_{doc['doc_hash'][:10]}",
+                    help=f"'{doc['source_file']}' dokümanını sil",
+                ):
+                    deleted = store.delete_document(doc["doc_hash"], workspace=active_ws)
+                    st.toast(f"'{doc['source_file']}' silindi ({deleted} parça).", icon="🗑️")
+                    st.rerun()
+
+        st.divider()
+
+        # 5. Retrieval Settings & Maintenance
+        with st.expander("⚙️ Arama ve Sohbet Ayarları", expanded=False):
+            st.session_state.top_k = st.slider(
+                "Getirilecek kaynak sayısı (Top-K)", min_value=2, max_value=12, value=int(st.session_state.top_k)
+            )
+            st.session_state.hybrid_alpha = st.slider(
+                "Hibrit Ağırlık (0=BM25/Anahtar Kelime, 1=Vektör)",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(st.session_state.hybrid_alpha),
+                step=0.05,
+            )
+            if st.button("🧹 Sohbet Geçmişini Temizle", use_container_width=True):
+                st.session_state.chat_histories[active_ws] = []
+                st.rerun()
+
+    # --- Main Area ---
+    stats = store.get_workspace_stats(active_ws)
+    st.title("🧠 EduBrain-AI · Kurumsal Multimodal RAG Platformu")
+    st.markdown(
+        "Çoklu çalışma alanı izolasyonu, **Hibrit Arama (Vektör + BM25/RRF)**, "
+        "**Halüsinasyon Önleme Kalkanı** ve **Canlı Grounding Telemetrisi** ile kaynaklı doküman asistanı."
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Aktif Çalışma Alanı", active_ws)
+    k2.metric("İndekslenen Doküman", stats["document_count"])
+    k3.metric("Toplam Bilgi Parçası", stats["chunk_count"])
+    k4.metric("API Durumu", "🟢 Bağlı" if active_api_key else "🟡 Çevrimdışı Özet Modu")
+
+    if not active_api_key:
+        st.info(
+            "💡 `GEMINI_API_KEY` henüz girilmedi. `.md`, `.txt` ve metin tabanlı `.pdf` "
+            "dosyalarını yükleyip hibrit arama yapabilirsiniz; Gemini LLM yanıtları ve Görsel OCR "
+            "için sol menüdeki **API Yapılandırması** alanından anahtarınızı girebilirsiniz."
+        )
+
+    tab_chat, tab_search = st.tabs(["💬 Kaynaklı RAG Sohbeti", "🔎 Hibrit Arama Laboratuvarı"])
+
+    with tab_chat:
+        history: List[Dict[str, Any]] = st.session_state.chat_histories.setdefault(active_ws, [])
+
+        for msg in history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg["role"] == "assistant" and msg.get("evaluation"):
+                    _render_telemetry_strip(msg["evaluation"], msg.get("model_used", "-"))
+                if msg["role"] == "assistant" and msg.get("sources"):
+                    _render_sources_expander(msg["sources"])
+
+        if prompt_text := st.chat_input(
+            f"'{active_ws}' çalışma alanındaki dokümanlara soru sorun..."
+        ):
+            history.append({"role": "user", "content": prompt_text})
             with st.chat_message("user"):
                 st.markdown(prompt_text)
 
-            # 2. RAG Chain Hazırlığı (Hafıza dahil)
-            rag_chain = initialize_rag_chain(st.session_state.vectorstore)
-            
-            # Chat history'yi memory'den çek
-            history = st.session_state.memory.load_memory_variables({}).get("history", [])
-
-            # 3. Asistan Cevabı
             with st.chat_message("assistant"):
-                message_placeholder = st.empty()
-                with st.spinner("Düşünüyor..."):
-                    try:
-                        # RAG zincirini tetikle
-                        response = rag_chain.invoke({
-                            "input": prompt_text,
-                            "history": history
-                        })
-                        
-                        full_response = response.get("answer", "Üzgünüm, cevap üretilemedi.")
-                        source_docs = response.get("context", [])
-                        
-                        # Cevabı parça parça yazdırma efekti (opsiyonel ama şık durur)
-                        message_placeholder.markdown(full_response)
-                        
-                        # Kaynaklar Expandable olarak eklensin
-                        if source_docs:
-                            with st.expander("📚 Yararlanılan Kaynaklar"):
-                                for i, doc in enumerate(source_docs):
-                                    st.markdown(f"**Kaynak {i+1}:**")
-                                    st.info(doc.page_content[:500] + ("..." if len(doc.page_content)>500 else ""))
-                                    
-                        # Hafızayı (Memory) güncelle
-                        st.session_state.memory.save_context(
-                            {"input": prompt_text}, 
-                            {"output": full_response}
+                with st.spinner("Hibrit arama ve doğrulama çalışıyor..."):
+                    rag_resp = rag_engine.answer_question(
+                        question=prompt_text,
+                        store=store,
+                        workspace=active_ws,
+                        k=int(st.session_state.top_k),
+                        alpha=float(st.session_state.hybrid_alpha),
+                        chat_history=history[:-1],
+                        api_key=active_api_key,
+                    )
+                    st.markdown(rag_resp.answer)
+                    eval_dict = rag_resp.evaluation.to_dict()
+                    sources_list = [h.to_dict() for h in rag_resp.hits]
+                    _render_telemetry_strip(eval_dict, rag_resp.model_used)
+                    _render_sources_expander(sources_list)
+                    for warn in rag_resp.warnings:
+                        st.caption(f"ℹ️ {warn}")
+
+            history.append(
+                {
+                    "role": "assistant",
+                    "content": rag_resp.answer,
+                    "evaluation": eval_dict,
+                    "sources": sources_list,
+                    "model_used": rag_resp.model_used,
+                }
+            )
+
+    with tab_search:
+        st.subheader(f"🔎 '{active_ws}' İçinde Doğrudan Hibrit Arama")
+        st.caption(
+            "Vektör benzerliği ile BM25/anahtar kelime ve ders/ürün kodu eşleşmesini RRF ile test edin."
+        )
+        search_q = st.text_input(
+            "Arama sorgusu (ders kodu, formül, kavram, madde numarası)",
+            placeholder="örn. BLM302 veya ISO-27001 şifreleme standardı",
+            key="hybrid_lab_query",
+        )
+        if search_q.strip():
+            hits = store.hybrid_search(
+                query=search_q.strip(),
+                workspace=active_ws,
+                k=int(st.session_state.top_k),
+                alpha=float(st.session_state.hybrid_alpha),
+            )
+            if not hits:
+                st.warning("Bu çalışma alanında eşleşen parça bulunamadı.")
+            else:
+                abstain, reason = rag_evaluator.should_abstain(hits)
+                if abstain:
+                    st.warning(f"🛡️ Halüsinasyon Kalkanı Uyarısı: {reason}")
+                else:
+                    st.success(f"✅ {len(hits)} ilgili kaynak parçası bulundu.")
+                for idx, h in enumerate(hits, start=1):
+                    with st.container(border=True):
+                        st.markdown(
+                            f"**#{idx} `{h.source_file}`** · Sayfa `{h.page_num}` · *{h.section_path}*  \n"
+                            f"Hibrit: **%{h.hybrid_score * 100:.1f}** · Vektör: %{h.vector_score * 100:.1f} · "
+                            f"BM25/Lexical: %{h.lexical_score * 100:.1f}"
                         )
+                        st.write(h.content)
 
-                    except Exception as e:
-                        full_response = "Beklenmedik bir hata oluştu. " + str(e)
-                        message_placeholder.error(full_response)
-
-            st.session_state.messages.append({"role": "assistant", "content": full_response})
 
 if __name__ == "__main__":
     main()

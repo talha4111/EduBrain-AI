@@ -1,12 +1,17 @@
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
 venv/
 env/
 .env
 .cursor/
 chroma_db/
 poppler_bin/
+*.db
+*.sqlite3
 *.jpeg
 *.jpg
 *.png
 *.pdf
+.streamlit/secrets.toml
